@@ -1,8 +1,8 @@
 # MCP (Model Context Protocol) package
 mcp==1.6.0
 
-# Anthropic API client for Claude integration
-anthropic==0.52.1
+# Google Gemini API client
+google-generativeai==0.8.3
 
 # Environment variable management
 python-dotenv==1.1.0

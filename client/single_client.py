@@ -1,14 +1,16 @@
 import asyncio
+import os
 from typing import Optional
 from contextlib import AsyncExitStack
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from anthropic import Anthropic
+import google.generativeai as genai
 from dotenv import load_dotenv
 
 load_dotenv()
+
 
 class MCPClient:
     def __init__(self, server_name: str):
@@ -18,7 +20,11 @@ class MCPClient:
         self.server_name = server_name
         self.session: Optional[ClientSession] = None
         self.exit_stack = AsyncExitStack()
-        self.anthropic = Anthropic()
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY environment variable not set.")
+        genai.configure(api_key=api_key)
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
         self.tools: list[dict] = []
 
     async def connect_to_server(self, server_script_path: str):
@@ -63,66 +69,71 @@ class MCPClient:
 
     async def process_query(self, query: str) -> str:
         """
-        Process a query using Claude and available tools
+        Process a query using Gemini and available tools
         """
-        messages = [
-            {
-                "role": "user",
-                "content": query,
-            },
-        ]
+        list_tools_response = await self.session.list_tools()
+        
+        # Convert MCP tools to Gemini function declarations
+        available_tools = []
+        for tool in list_tools_response.tools:
+            # Clean the schema for Gemini compatibility
+            cleaned_schema = dict(tool.inputSchema)
+            if "additionalProperties" in cleaned_schema:
+                del cleaned_schema["additionalProperties"]
+                
+            tool_def = {
+                "function_declarations": [{
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": cleaned_schema,
+                }]
+            }
+            available_tools.append(tool_def)
 
-        response = await self.session.list_tools()
-        available_tools = [{
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": tool.inputSchema,
-        } for tool in response.tools]
+        chat = self.model.start_chat()
 
-        # Initial Claude API call
-        response = self.anthropic.messages.create(
-            model="claude-3-5-sonnet-20241022",
-            max_tokens=1000,
-            messages=messages,
+        response = chat.send_message(
+            query,
             tools=available_tools,
         )
 
-        # Process response and handle tool calls
-        tool_results = []
         final_text = []
 
-        for content in response.content:
-            if content.type == "text":
-                final_text.append(content.text)
-            elif content.type == "tool_use":
-                tool_name = content.name
-                tool_args = content.input
+        # Check if Gemini wants to use tools
+        function_calls = []
+        if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
+            for part in response.candidates[0].content.parts:
+                if part.function_call:
+                    function_calls.append(part.function_call)
 
-                # Execute tool call
-                result = await self.session.call_tool(tool_name, tool_args)
-                tool_results.append({"call": tool_name, "result": result})
+        if function_calls:
+            # Execute tool calls
+            for tool_call in function_calls:
+                tool_name = tool_call.name
+                tool_args = dict(tool_call.args)
+
                 final_text.append(f"[Calling tool {tool_name} with args {tool_args}]")
+                
+                result = await self.session.call_tool(tool_name, tool_args)
 
-                # Continue conversation with tool results
-                if hasattr(content, "text") and content.text:
-                    messages.append({
-                        "role": "assistant",
-                        "content": content.text,
-                    })
-
-                messages.append({
-                    "role": "user",
-                    "content": result.content,
-                })
-
-                # Get next response from Claude
-                response = self.anthropic.messages.create(
-                    model="claude-3-5-sonnet-20241022",
-                    max_tokens=1000,
-                    messages=messages,
-                )
-
-                final_text.append(response.content[0].text)
+                # Extract text content from MCP result
+                if hasattr(result, 'content') and result.content:
+                    if isinstance(result.content, list) and len(result.content) > 0:
+                        text_content = result.content[0]
+                        if hasattr(text_content, 'text'):
+                            response_text = text_content.text
+                        else:
+                            response_text = str(text_content)
+                    else:
+                        response_text = str(result.content)
+                else:
+                    response_text = str(result)
+                
+                final_text.append(f"Tool result: {response_text}")
+        else:
+            # No tools called, just return the text response
+            if response.text:
+                final_text.append(response.text)
 
         return "\n".join(final_text)
 

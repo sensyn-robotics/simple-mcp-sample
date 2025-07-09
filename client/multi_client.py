@@ -1,5 +1,6 @@
 import asyncio
-from anthropic import Anthropic
+import os
+import google.generativeai as genai
 from dotenv import load_dotenv
 from single_client import MCPClient
 
@@ -8,7 +9,11 @@ load_dotenv()
 class MultiMCPClient:
     def __init__(self):
         self.clients: dict[str, MCPClient] = {}
-        self.anthropic = Anthropic()
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY environment variable not set.")
+        genai.configure(api_key=api_key)
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
 
     async def add_client(self, server_name: str, server_script_path: str):
         """
@@ -22,55 +27,73 @@ class MultiMCPClient:
         """
         Process query across all connected servers.
         """
-
-        # Gather tools from all clients
         all_tools = []
         for client in self.clients.values():
             response = await client.session.list_tools()
-            tools = [{
-                "name": f"{client.server_name}-{tool.name}",
-                "description": tool.description,
-                "input_schema": tool.inputSchema,
-            } for tool in response.tools]
-            all_tools.extend(tools)
+            for tool in response.tools:
+                # Clean the schema for Gemini compatibility
+                cleaned_schema = dict(tool.inputSchema)
+                if "additionalProperties" in cleaned_schema:
+                    del cleaned_schema["additionalProperties"]
+                
+                tool_def = {
+                    "function_declarations": [{
+                        "name": f"{client.server_name}-{tool.name}",
+                        "description": tool.description,
+                        "parameters": cleaned_schema,
+                    }]
+                }
+                all_tools.append(tool_def)
 
-        messages = [
-            {
-                "role": "user",
-                "content": query,
-            }
-        ]
-
-        # Initial Claude API call
-        response = self.anthropic.messages.create(
-            model="claude-3-5-sonnet-20241022",
-            max_tokens=1000,
-            messages=messages,
+        chat = self.model.start_chat()
+        response = chat.send_message(
+            query,
             tools=all_tools,
         )
 
         final_text = []
-        for content in response.content:
-            if content.type == "text":
-                final_text.append(content.text)
-            elif content.type == "tool_use":
-                print(f"Tool call: {content.name} with args {content.input}")
+        
+        # Check if Gemini wants to use tools
+        function_calls = []
+        if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
+            for part in response.candidates[0].content.parts:
+                if part.function_call:
+                    function_calls.append(part.function_call)
 
-                # Parse server name from tool name (format: "server-tool")
-                tool_name = content.name
-                server_name, tool_name = tool_name.split("-", 1)
+        if function_calls:
+            # Execute tool calls
+            for tool_call in function_calls:
+                full_tool_name = tool_call.name
+                server_name, tool_name = full_tool_name.split("-", 1)
 
                 if server_name not in self.clients:
                     final_text.append(f"Error: Server '{server_name}' not found")
                     continue
 
                 client = self.clients[server_name]
-                tool_args = content.input
+                tool_args = dict(tool_call.args)
                 
-                # Execute tool call
-                result = await client.session.call_tool(tool_name, tool_args)
                 final_text.append(f"[{server_name}] Calling tool {tool_name} with args {tool_args}")
-                final_text.append(result.content[0].text)
+                result = await client.session.call_tool(tool_name, tool_args)
+
+                # Extract text content from MCP result
+                if hasattr(result, 'content') and result.content:
+                    if isinstance(result.content, list) and len(result.content) > 0:
+                        text_content = result.content[0]
+                        if hasattr(text_content, 'text'):
+                            response_text = text_content.text
+                        else:
+                            response_text = str(text_content)
+                    else:
+                        response_text = str(result.content)
+                else:
+                    response_text = str(result)
+                
+                final_text.append(f"Tool result: {response_text}")
+        else:
+            # No tools called, just return the text response
+            if response.text:
+                final_text.append(response.text)
         
         return "\n".join(final_text)
 
