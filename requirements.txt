@@ -1,5 +1,5 @@
 # MCP (Model Context Protocol) package
-mcp==1.6.0
+mcp==1.23.0
 
 # Anthropic API client for Claude integration
 anthropic==0.52.1
